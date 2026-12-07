@@ -8,7 +8,7 @@ import json
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Deque, Dict, Optional, Tuple
+from typing import Any, Deque, Dict, Tuple
 
 from .db import Database
 
@@ -46,7 +46,9 @@ def normalize_prompt_hash(model: str, payload: Dict[str, Any]) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-def compute_cache_key(agent_id: str, model: str, payload: Dict[str, Any]) -> Tuple[bool, str]:
+def compute_cache_key(
+    workspace_id: str, agent_id: str, model: str, payload: Dict[str, Any]
+) -> Tuple[bool, str]:
     """Return (is_cacheable, cache_key). Only deterministic (temperature <= 0.2), non-streaming requests cache."""
     if payload.get("stream"):
         return False, ""
@@ -57,14 +59,14 @@ def compute_cache_key(agent_id: str, model: str, payload: Dict[str, Any]) -> Tup
                 return False, ""
         except (TypeError, ValueError):
             return False, ""
-    # Default temperature if omitted is treated as deterministic only when explicitly <= 0.2 OR omitted?
-    # Wait: OpenAI default temperature is 1.0, so let's require temperature <= 0.2 when present,
-    # OR if temperature is omitted and user explicitly passes seed, or let's allow temperature <= 0.2 (including 0 / 0.0 / 0.1 / 0.2).
     if temp is None and payload.get("seed") is None:
         return False, ""
 
     prompt_hash = normalize_prompt_hash(model, payload)
-    key_input = f"{agent_id}:{model}:{prompt_hash}:{payload.get('max_tokens')}:{payload.get('seed')}"
+    key_input = (
+        f"{workspace_id}:{agent_id}:{model}:{prompt_hash}:"
+        f"{payload.get('max_tokens')}:{payload.get('seed')}"
+    )
     return True, hashlib.sha256(key_input.encode("utf-8")).hexdigest()
 
 
@@ -74,21 +76,24 @@ class GuardEngine:
     def __init__(self, db: Database) -> None:
         self.db = db
         self._lock = threading.RLock()
-        # agent_id -> deque of timestamps (for RPM)
         self._rpm_windows: Dict[str, Deque[float]] = collections.defaultdict(collections.deque)
-        # (agent_id, prompt_hash) -> deque of timestamps (for loop detection)
         self._loop_windows: Dict[Tuple[str, str], Deque[float]] = collections.defaultdict(
             collections.deque
         )
 
     def evaluate_request(
-        self, agent: Dict[str, Any], model: str, payload: Dict[str, Any]
+        self,
+        agent: Dict[str, Any],
+        model: str,
+        payload: Dict[str, Any],
+        monthly_call_limit: int = 0,
     ) -> GuardResult:
-        """Atomically evaluate key status, budget caps, rate limits, and runaway loops."""
+        """Atomically evaluate key status, plan quota, budget caps, rate limits, and runaway loops."""
         now = time.time()
+        workspace_id = agent.get("workspace_id", "")
         agent_id = agent["id"]
         prompt_hash = normalize_prompt_hash(model, payload)
-        cacheable, cache_key = compute_cache_key(agent_id, model, payload)
+        cacheable, cache_key = compute_cache_key(workspace_id, agent_id, model, payload)
         if int(agent.get("cache_ttl_sec", 0)) <= 0:
             cacheable = False
 
@@ -102,8 +107,23 @@ class GuardEngine:
                     prompt_hash=prompt_hash,
                 )
 
+            # 0. Workspace Monthly Plan Call Quota (if finite)
+            if monthly_call_limit > 0:
+                monthly_calls = self.db.count_workspace_monthly_calls(workspace_id)
+                if monthly_calls >= monthly_call_limit:
+                    return GuardResult(
+                        allowed=False,
+                        code="plan_quota_exceeded",
+                        http_status=429,
+                        message=(
+                            f"Workspace monthly call quota reached ({monthly_calls}/{monthly_call_limit}). "
+                            "Upgrade to Pro or Scale via Polar.sh in /app."
+                        ),
+                        prompt_hash=prompt_hash,
+                    )
+
             # 1. Hard Dollar Spend-Cap (daily & monthly)
-            spend = self.db.get_agent_spend(agent_id)
+            spend = self.db.get_agent_spend(workspace_id, agent_id)
             daily_cap = float(agent["daily_budget_usd"])
             monthly_cap = float(agent["monthly_budget_usd"])
             if daily_cap > 0 and spend["daily_spend_usd"] >= daily_cap:
@@ -156,7 +176,6 @@ class GuardEngine:
             while loop_q and loop_q[0] < cutoff_loop:
                 loop_q.popleft()
 
-            # Current request would be repeat #(len(loop_q) + 1)
             if len(loop_q) + 1 >= loop_max:
                 loop_q.append(now)
                 return GuardResult(
@@ -170,7 +189,6 @@ class GuardEngine:
                     prompt_hash=prompt_hash,
                 )
 
-            # Record request in sliding windows
             rpm_q.append(now)
             loop_q.append(now)
 

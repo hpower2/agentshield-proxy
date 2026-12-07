@@ -1,4 +1,4 @@
-"""HTTP server & routing for AgentShield Proxy (OpenAI-compatible proxy + SaaS dashboard)."""
+"""HTTP server & routing for AgentShield Proxy v2.0 (Multi-Tenant SaaS + OpenAI-compatible proxy)."""
 
 from __future__ import annotations
 
@@ -10,10 +10,17 @@ from typing import Any, Dict, Optional, Tuple
 
 from . import __version__
 from . import logging_util as log
+from .auth import (
+    build_clear_session_cookie,
+    build_session_cookie,
+    extract_session_token,
+    is_valid_email,
+)
 from .config import Settings
-from .dashboard import DASHBOARD_HTML
+from .dashboard import render_app_html
 from .db import Database
 from .guard import GuardEngine
+from .landing import render_landing_html
 from .polar import PolarLicenseManager
 from .pricing import calculate_cost_usd, estimate_prompt_tokens, list_pricing_table
 from .proxy import UpstreamClient, UpstreamError
@@ -25,11 +32,13 @@ class AgentShieldApp:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self.db = Database(settings.db_path)
+        self.db = Database(settings.db_path, master_key=settings.master_key)
         self.guard = GuardEngine(self.db)
         self.webhooks = WebhookDispatcher(self.db, timeout_sec=settings.webhook_timeout_sec)
         self.polar = PolarLicenseManager(self.db, settings)
-        self.upstream = UpstreamClient(settings)
+        self.upstream = UpstreamClient(settings, db=self.db)
+        self.landing_html = render_landing_html(settings).encode("utf-8")
+        self.app_html = render_app_html(settings).encode("utf-8")
 
     def close(self) -> None:
         self.db.close()
@@ -48,12 +57,15 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        # Suppress default stderr logging; we use structured logging_util
         pass
 
     @property
     def app(self) -> AgentShieldApp:
         return self.server.app  # type: ignore[attr-defined]
+
+    def _is_https_request(self) -> bool:
+        proto = self.headers.get("X-Forwarded-Proto", "").strip().lower()
+        return self.app.settings.secure_cookies or proto == "https"
 
     # ------------------------------------------------------------------
     # HTTP Verb Dispatch
@@ -69,13 +81,19 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
 
-        if path == "/" or path == "/dashboard":
-            body = DASHBOARD_HTML.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
+        if path == "/":
+            self._send_html(200, self.app.landing_html)
+            return
+
+        if path == "/app":
+            self._send_html(200, self.app.app_html)
+            return
+
+        if path == "/dashboard":
+            self.send_response(302)
+            self.send_header("Location", "/app")
+            self.send_header("Content-Length", "0")
             self.end_headers()
-            self.wfile.write(body)
             return
 
         if path == "/healthz":
@@ -86,25 +104,46 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
             self._handle_v1_models()
             return
 
-        if path.startswith("/api/"):
-            if not self._check_admin_auth():
+        if path == "/api/auth/me":
+            ctx = self._resolve_session()
+            if not ctx:
+                self._send_json(401, {"authenticated": False, "error": "Not authenticated"})
                 return
+            self._send_json(
+                200,
+                {
+                    "authenticated": True,
+                    "user": ctx["user"],
+                    "workspace": ctx["workspace"],
+                },
+            )
+            return
+
+        if path == "/api/pricing":
+            self._send_json(200, {"models": list_pricing_table()})
+            return
+
+        if path.startswith("/api/"):
+            ctx = self._require_session()
+            if not ctx:
+                return
+            ws_id = ctx["workspace_id"]
             if path == "/api/overview":
-                self._send_json(200, self.app.db.get_overview_stats())
-            elif path == "/api/pricing":
-                self._send_json(200, {"models": list_pricing_table()})
+                self._send_json(200, self.app.db.get_overview_stats(ws_id))
             elif path == "/api/agents":
-                self._send_json(200, {"agents": self.app.db.list_agents()})
+                self._send_json(200, {"agents": self.app.db.list_agents(ws_id)})
             elif path == "/api/logs":
                 limit = int(qs.get("limit", ["50"])[0])
-                self._send_json(200, {"logs": self.app.db.get_recent_logs(limit=limit)})
+                self._send_json(200, {"logs": self.app.db.get_recent_logs(ws_id, limit=limit)})
             elif path == "/api/alerts":
                 limit = int(qs.get("limit", ["50"])[0])
-                self._send_json(200, {"alerts": self.app.db.get_recent_alerts(limit=limit)})
+                self._send_json(200, {"alerts": self.app.db.get_recent_alerts(ws_id, limit=limit)})
             elif path == "/api/webhooks":
-                self._send_json(200, {"webhooks": self.app.db.list_webhooks()})
+                self._send_json(200, {"webhooks": self.app.db.list_webhooks(ws_id)})
             elif path == "/api/license":
-                self._send_json(200, self.app.polar.get_plan_limits())
+                self._send_json(200, self.app.polar.get_plan_limits(ws_id))
+            elif path == "/api/workspace/upstream":
+                self._send_json(200, self.app.db.get_workspace_upstream_public(ws_id))
             else:
                 self._send_json(404, {"error": "Not found"})
             return
@@ -119,29 +158,45 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
             self._handle_v1_chat_completions()
             return
 
+        if path == "/api/auth/signup":
+            self._handle_signup()
+            return
+
+        if path == "/api/auth/login":
+            self._handle_login()
+            return
+
+        if path == "/api/auth/logout":
+            self._handle_logout()
+            return
+
         if path.startswith("/api/"):
-            if not self._check_admin_auth():
+            ctx = self._require_session()
+            if not ctx:
                 return
+            ws_id = ctx["workspace_id"]
+
             if path == "/api/agents":
-                self._handle_create_agent()
+                self._handle_create_agent(ws_id)
             elif path.startswith("/api/agents/") and path.endswith("/revoke"):
                 agent_id = path[len("/api/agents/") : -len("/revoke")].strip("/")
-                updated = self.app.db.revoke_agent(agent_id)
+                updated = self.app.db.revoke_agent(ws_id, agent_id)
                 if not updated:
                     self._send_json(404, {"error": "Agent not found"})
                 else:
-                    log.info("Agent key revoked", agent_id=agent_id, name=updated["name"])
+                    log.info("Agent key revoked", workspace_id=ws_id, agent_id=agent_id, name=updated["name"])
                     self._send_json(200, {"agent": updated})
             elif path == "/api/webhooks":
-                self._handle_create_webhook()
+                self._handle_create_webhook(ws_id)
             elif path == "/api/webhooks/test":
                 res = self.app.webhooks.emit_alert(
+                    workspace_id=ws_id,
                     agent_id="system",
                     agent_name="AgentShield System",
                     event_type="test_alert",
                     severity="warning",
                     message="Test alert from AgentShield Proxy dashboard.",
-                    metadata={"version": __version__},
+                    metadata={"version": __version__, "workspace_id": ws_id},
                     sync=True,
                 )
                 self._send_json(200, res)
@@ -149,7 +204,7 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body()
                 if body is None:
                     return
-                res = self.app.polar.validate_and_activate(str(body.get("license_key", "")))
+                res = self.app.polar.validate_and_activate(ws_id, str(body.get("license_key", "")))
                 status = 200 if res.get("ok") else 400
                 self._send_json(status, res)
             else:
@@ -158,21 +213,63 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
 
         self._send_json(404, {"error": "Not found"})
 
+    def do_PUT(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        if path == "/api/workspace/upstream":
+            ctx = self._require_session()
+            if not ctx:
+                return
+            ws_id = ctx["workspace_id"]
+            body = self._read_json_body()
+            if body is None:
+                return
+
+            upstream_url = body.get("upstream_url")
+            if upstream_url is not None:
+                u = str(upstream_url).strip()
+                if u and not u.startswith(("http://", "https://", "mock://")):
+                    self._send_json(
+                        400,
+                        {"error": "upstream_url must start with https://, http://, or mock://"},
+                    )
+                    return
+
+            updated = self.app.db.update_workspace_upstream(
+                workspace_id=ws_id,
+                upstream_url=upstream_url,
+                upstream_api_key=body.get("upstream_api_key"),
+                clear_api_key=bool(body.get("clear_api_key", False)),
+            )
+            log.info(
+                "Workspace BYOK upstream updated",
+                workspace_id=ws_id,
+                upstream_url=updated["upstream_url"] or "(default)",
+                has_key=updated["has_upstream_api_key"],
+            )
+            self._send_json(200, updated)
+            return
+
+        self._send_json(404, {"error": "Not found"})
+
     def do_PATCH(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         if path.startswith("/api/agents/"):
-            if not self._check_admin_auth():
+            ctx = self._require_session()
+            if not ctx:
                 return
+            ws_id = ctx["workspace_id"]
             agent_id = path[len("/api/agents/") :].strip("/")
             body = self._read_json_body()
             if body is None:
                 return
-            updated = self.app.db.update_agent(agent_id, body)
+            updated = self.app.db.update_agent(ws_id, agent_id, body)
             if not updated:
                 self._send_json(404, {"error": "Agent not found"})
                 return
-            log.info("Agent guardrails updated", agent_id=agent_id)
+            log.info("Agent guardrails updated", workspace_id=ws_id, agent_id=agent_id)
             self._send_json(200, {"agent": updated})
             return
         self._send_json(404, {"error": "Not found"})
@@ -181,13 +278,107 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         if path.startswith("/api/webhooks/"):
-            if not self._check_admin_auth():
+            ctx = self._require_session()
+            if not ctx:
                 return
+            ws_id = ctx["workspace_id"]
             wh_id = path[len("/api/webhooks/") :].strip("/")
-            ok = self.app.db.delete_webhook(wh_id)
+            ok = self.app.db.delete_webhook(ws_id, wh_id)
             self._send_json(200 if ok else 404, {"deleted": ok})
             return
         self._send_json(404, {"error": "Not found"})
+
+    # ------------------------------------------------------------------
+    # Multi-Tenant Auth Handlers (/api/auth/*)
+    # ------------------------------------------------------------------
+    def _resolve_session(self) -> Optional[Dict[str, Any]]:
+        token = extract_session_token(self.headers.get("Cookie", ""))
+        if not token:
+            token = self.headers.get("X-Session-Token", "").strip() or None
+        if not token:
+            return None
+        return self.app.db.get_session_context(token)
+
+    def _require_session(self) -> Optional[Dict[str, Any]]:
+        ctx = self._resolve_session()
+        if not ctx:
+            self._send_json(401, {"error": "Authentication required. Please sign in at /app."})
+            return None
+        return ctx
+
+    def _handle_signup(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        email = str(body.get("email", "")).strip()
+        password = str(body.get("password", ""))
+        workspace_name = str(body.get("workspace_name", "")).strip()
+
+        if not is_valid_email(email):
+            self._send_json(400, {"error": "Please enter a valid email address."})
+            return
+        if len(password) < 8:
+            self._send_json(400, {"error": "Password must be at least 8 characters."})
+            return
+
+        result, err = self.app.db.signup_user(email, password, workspace_name)
+        if err or not result:
+            self._send_json(409, {"error": err or "Could not create account."})
+            return
+
+        cookie = build_session_cookie(result["session_token"], secure=self._is_https_request())
+        log.info(
+            "User signed up",
+            user_id=result["user"]["id"],
+            workspace_id=result["workspace"]["id"],
+        )
+        self._send_json(
+            201,
+            {
+                "authenticated": True,
+                "user": result["user"],
+                "workspace": result["workspace"],
+            },
+            extra_headers={"Set-Cookie": cookie},
+        )
+
+    def _handle_login(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        email = str(body.get("email", "")).strip()
+        password = str(body.get("password", ""))
+        if not email or not password:
+            self._send_json(400, {"error": "Email and password are required."})
+            return
+
+        result, err = self.app.db.login_user(email, password)
+        if err or not result:
+            self._send_json(401, {"error": err or "Invalid email or password."})
+            return
+
+        cookie = build_session_cookie(result["session_token"], secure=self._is_https_request())
+        log.info(
+            "User logged in",
+            user_id=result["user"]["id"],
+            workspace_id=result["workspace"]["id"],
+        )
+        self._send_json(
+            200,
+            {
+                "authenticated": True,
+                "user": result["user"],
+                "workspace": result["workspace"],
+            },
+            extra_headers={"Set-Cookie": cookie},
+        )
+
+    def _handle_logout(self) -> None:
+        token = extract_session_token(self.headers.get("Cookie", ""))
+        if token:
+            self.app.db.delete_session(token)
+        cookie = build_clear_session_cookie(secure=self._is_https_request())
+        self._send_json(200, {"ok": True}, extra_headers={"Set-Cookie": cookie})
 
     # ------------------------------------------------------------------
     # Proxy Endpoints (/v1/*)
@@ -237,6 +428,7 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
         agent = self._authenticate_agent()
         if not agent:
             return
+        ws_id = agent.get("workspace_id", "")
 
         payload = self._read_json_body()
         if payload is None:
@@ -247,11 +439,18 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
             self._send_openai_error(400, "Missing required field: 'model'.", "invalid_request_error")
             return
 
-        # 1. Guardrails evaluation (Budget Cap, Rate Limit, Loop Kill-Switch)
-        guard = self.app.guard.evaluate_request(agent, model, payload)
+        # Resolve workspace monthly call quota
+        plan = self.app.polar.get_plan_limits(ws_id)
+        monthly_call_limit = int(plan.get("max_calls_mo", 0))
+
+        # 1. Guardrails evaluation (Plan Quota, Budget Cap, Rate Limit, Loop Kill-Switch)
+        guard = self.app.guard.evaluate_request(
+            agent, model, payload, monthly_call_limit=monthly_call_limit
+        )
         if not guard.allowed:
             latency_ms = int((time.monotonic() - t0) * 1000)
             self.app.db.log_request(
+                workspace_id=ws_id,
                 agent_id=agent["id"],
                 agent_name=agent["name"],
                 model=model,
@@ -267,6 +466,7 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
             )
             log.warn(
                 "Request blocked by guardrail",
+                workspace_id=ws_id,
                 agent=agent["name"],
                 model=model,
                 reason=guard.code,
@@ -274,6 +474,7 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
             if guard.code in ("runaway_loop_detected", "budget_exceeded"):
                 severity = "critical" if guard.code == "runaway_loop_detected" else "warning"
                 self.app.webhooks.emit_alert(
+                    workspace_id=ws_id,
                     agent_id=agent["id"],
                     agent_name=agent["name"],
                     event_type=guard.code,
@@ -290,13 +491,14 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
             )
             return
 
-        # 2. Automatic Response Cache check
+        # 2. Automatic Response Cache check (workspace-isolated)
         if guard.cacheable:
-            cached = self.app.db.get_cached_response(guard.cache_key)
+            cached = self.app.db.get_cached_response(ws_id, guard.cache_key)
             if cached is not None:
                 latency_ms = int((time.monotonic() - t0) * 1000)
                 saved = float(cached["original_cost_usd"])
                 self.app.db.log_request(
+                    workspace_id=ws_id,
                     agent_id=agent["id"],
                     agent_name=agent["name"],
                     model=model,
@@ -312,6 +514,7 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
                 )
                 log.info(
                     "Proxy cache HIT",
+                    workspace_id=ws_id,
                     agent=agent["name"],
                     model=model,
                     saved_usd=f"{saved:.6f}",
@@ -330,7 +533,7 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
 
         # 3. Streaming upstream forward
         if payload.get("stream"):
-            self._handle_streaming_completion(agent, model, payload, guard.prompt_hash, t0)
+            self._handle_streaming_completion(ws_id, agent, model, payload, guard.prompt_hash, t0)
             return
 
         # 4. Non-streaming upstream forward
@@ -339,6 +542,7 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
         except UpstreamError as e:
             latency_ms = int((time.monotonic() - t0) * 1000)
             self.app.db.log_request(
+                workspace_id=ws_id,
                 agent_id=agent["id"],
                 agent_name=agent["name"],
                 model=model,
@@ -376,6 +580,7 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
         cache_label = "MISS" if guard.cacheable else "BYPASS"
         if guard.cacheable:
             self.app.db.set_cached_response(
+                workspace_id=ws_id,
                 cache_key=guard.cache_key,
                 agent_id=agent["id"],
                 model=model,
@@ -388,6 +593,7 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
 
         latency_ms = int((time.monotonic() - t0) * 1000)
         self.app.db.log_request(
+            workspace_id=ws_id,
             agent_id=agent["id"],
             agent_name=agent["name"],
             model=model,
@@ -403,6 +609,7 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
         )
         log.info(
             "Proxy completion forwarded",
+            workspace_id=ws_id,
             agent=agent["name"],
             model=model,
             tokens=f"{p_tok}+{c_tok}",
@@ -421,6 +628,7 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
 
     def _handle_streaming_completion(
         self,
+        workspace_id: str,
         agent: Dict[str, Any],
         model: str,
         payload: Dict[str, Any],
@@ -481,6 +689,7 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
         cost_usd = calculate_cost_usd(model, p_tok, c_tok)
         latency_ms = int((time.monotonic() - t0) * 1000)
         self.app.db.log_request(
+            workspace_id=workspace_id,
             agent_id=agent["id"],
             agent_name=agent["name"],
             model=model,
@@ -496,24 +705,10 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
         )
 
     # ------------------------------------------------------------------
-    # Admin API Handlers (/api/*)
+    # Workspace API Helpers (/api/*)
     # ------------------------------------------------------------------
-    def _check_admin_auth(self) -> bool:
-        expected = self.app.settings.admin_api_key
-        if not expected:
-            return True
-        provided = self.headers.get("X-Admin-Key", "").strip()
-        if not provided:
-            auth = self.headers.get("Authorization", "")
-            if auth.lower().startswith("bearer "):
-                provided = auth[7:].strip()
-        if provided != expected:
-            self._send_json(401, {"error": "Unauthorized: invalid ADMIN_API_KEY"})
-            return False
-        return True
-
-    def _handle_create_agent(self) -> None:
-        allowed, reason = self.app.polar.can_create_agent()
+    def _handle_create_agent(self, workspace_id: str) -> None:
+        allowed, reason = self.app.polar.can_create_agent(workspace_id)
         if not allowed:
             self._send_json(403, {"error": reason, "code": "plan_limit_reached"})
             return
@@ -521,6 +716,7 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         agent = self.app.db.create_agent_key(
+            workspace_id=workspace_id,
             name=str(body.get("name", "Agent")),
             daily_budget_usd=float(body.get("daily_budget_usd", 10.0)),
             monthly_budget_usd=float(body.get("monthly_budget_usd", 100.0)),
@@ -531,10 +727,10 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
             upstream_url=str(body.get("upstream_url", "")),
             upstream_api_key=str(body.get("upstream_api_key", "")),
         )
-        log.info("Created new agent key", agent_id=agent["id"], name=agent["name"])
+        log.info("Created new agent key", workspace_id=workspace_id, agent_id=agent["id"], name=agent["name"])
         self._send_json(201, {"agent": agent})
 
-    def _handle_create_webhook(self) -> None:
+    def _handle_create_webhook(self, workspace_id: str) -> None:
         body = self._read_json_body()
         if body is None:
             return
@@ -543,13 +739,14 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "Webhook url must start with http:// or https://"})
             return
         wh = self.app.db.create_webhook(
+            workspace_id=workspace_id,
             name=str(body.get("name", "Webhook")),
             provider=str(body.get("provider", "generic")),
             url=url,
             telegram_chat_id=str(body.get("telegram_chat_id", "")),
             events=str(body.get("events", "*")),
         )
-        log.info("Registered webhook", id=wh["id"], provider=wh["provider"])
+        log.info("Registered webhook", workspace_id=workspace_id, id=wh["id"], provider=wh["provider"])
         self._send_json(201, {"webhook": wh})
 
     # ------------------------------------------------------------------
@@ -573,11 +770,19 @@ class AgentShieldHandler(BaseHTTPRequestHandler):
 
     def _send_cors_headers(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
         self.send_header(
             "Access-Control-Allow-Headers",
-            "Authorization, Content-Type, X-API-Key, X-Admin-Key",
+            "Authorization, Content-Type, X-API-Key, X-Session-Token",
         )
+
+    def _send_html(self, status_code: int, body: bytes) -> None:
+        self.send_response(status_code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
 
     def _send_json(
         self,

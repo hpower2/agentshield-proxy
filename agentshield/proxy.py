@@ -1,4 +1,4 @@
-"""OpenAI-compatible upstream proxy forwarder with streaming & built-in mock mode."""
+"""OpenAI-compatible upstream proxy forwarder with streaming, BYOK workspace keys & built-in mock mode."""
 
 from __future__ import annotations
 
@@ -7,9 +7,10 @@ import secrets
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, Iterable, Tuple
+from typing import Any, Dict, Iterable, Optional, Tuple
 
 from .config import Settings
+from .db import Database
 from .pricing import estimate_prompt_tokens
 
 
@@ -22,14 +23,27 @@ class UpstreamError(Exception):
 
 
 class UpstreamClient:
-    """Forwards /v1/chat/completions and /v1/models to any OpenAI-compatible upstream."""
+    """Forwards /v1/chat/completions and /v1/models using Agent -> Workspace BYOK -> Server fallback."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, db: Optional[Database] = None) -> None:
         self.settings = settings
+        self.db = db
 
     def resolve_upstream(self, agent: Dict[str, Any]) -> Tuple[str, str]:
-        base = (agent.get("upstream_url") or self.settings.openai_upstream_url).rstrip("/")
-        key = agent.get("upstream_api_key") or self.settings.openai_api_key
+        ws_url, ws_key = ("", "")
+        if self.db is not None and agent.get("workspace_id"):
+            ws_url, ws_key = self.db.get_workspace_upstream_decrypted(agent["workspace_id"])
+
+        base = (
+            agent.get("upstream_url")
+            or ws_url
+            or self.settings.openai_upstream_url
+        ).rstrip("/")
+        key = (
+            agent.get("upstream_api_key")
+            or ws_key
+            or self.settings.openai_api_key
+        )
         return base, key
 
     def is_mock(self, base_url: str) -> bool:
@@ -59,7 +73,7 @@ class UpstreamClient:
             }
 
         url = f"{base_url}/models"
-        headers = {"Accept": "application/json", "User-Agent": "AgentShield-Proxy/1.0"}
+        headers = {"Accept": "application/json", "User-Agent": "AgentShield-Proxy/2.0"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         req = urllib.request.Request(url, headers=headers, method="GET")
@@ -85,7 +99,7 @@ class UpstreamClient:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "AgentShield-Proxy/1.0",
+            "User-Agent": "AgentShield-Proxy/2.0",
         }
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -115,12 +129,11 @@ class UpstreamClient:
         headers = {
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
-            "User-Agent": "AgentShield-Proxy/1.0",
+            "User-Agent": "AgentShield-Proxy/2.0",
         }
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
-        # Request usage chunk in OpenAI streaming if not specified
         fwd = dict(payload)
         if "stream_options" not in fwd:
             fwd["stream_options"] = {"include_usage": True}

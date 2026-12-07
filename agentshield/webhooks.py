@@ -1,4 +1,4 @@
-"""Real webhook alerting for Slack, Discord, Telegram, and Generic JSON endpoints."""
+"""Real webhook alerting for Slack, Discord, Telegram, and Generic JSON endpoints (workspace-isolated)."""
 
 from __future__ import annotations
 
@@ -74,7 +74,6 @@ def build_webhook_payload(
             "parse_mode": "HTML",
         }
 
-    # Generic JSON
     return {
         "service": "agentshield-proxy",
         "event_type": event_type,
@@ -87,7 +86,7 @@ def build_webhook_payload(
 
 
 class WebhookDispatcher:
-    """Delivers real HTTP POST webhooks to configured endpoints."""
+    """Delivers real HTTP POST webhooks strictly scoped to a workspace."""
 
     def __init__(self, db: Database, timeout_sec: float = 8.0) -> None:
         self.db = db
@@ -95,6 +94,7 @@ class WebhookDispatcher:
 
     def emit_alert(
         self,
+        workspace_id: str,
         agent_id: str,
         agent_name: str,
         event_type: str,
@@ -103,9 +103,10 @@ class WebhookDispatcher:
         metadata: Dict[str, Any] | None = None,
         sync: bool = False,
     ) -> Dict[str, Any]:
-        """Persist alert in DB and dispatch to all matching enabled webhooks."""
+        """Persist alert in DB and dispatch to matching enabled webhooks in that workspace."""
         meta = metadata or {}
         alert_id = self.db.record_alert(
+            workspace_id=workspace_id,
             agent_id=agent_id,
             agent_name=agent_name,
             event_type=event_type,
@@ -113,7 +114,7 @@ class WebhookDispatcher:
             message=message,
             webhook_delivered=0,
         )
-        webhooks = self.db.list_webhooks(enabled_only=True)
+        webhooks = self.db.list_webhooks(workspace_id, enabled_only=True)
         matching = [w for w in webhooks if self._matches_event(w["events"], event_type)]
 
         if not matching:
@@ -200,7 +201,7 @@ class WebhookDispatcher:
             data=data,
             headers={
                 "Content-Type": "application/json",
-                "User-Agent": "AgentShield-Proxy/1.0",
+                "User-Agent": "AgentShield-Proxy/2.0",
             },
             method="POST",
         )
