@@ -32,11 +32,11 @@ class PolarLicenseManager:
         if tier == "scale":
             max_agents = self.settings.scale_tier_max_agents
             max_calls_mo = self.settings.scale_tier_max_calls_mo
-            price = "$199/mo"
+            price = "$49/mo"
         elif tier == "pro":
             max_agents = self.settings.pro_tier_max_agents
             max_calls_mo = self.settings.pro_tier_max_calls_mo
-            price = "$49/mo"
+            price = "$15/mo"
         else:
             max_agents = self.settings.free_tier_max_agents
             max_calls_mo = self.settings.free_tier_max_calls_mo

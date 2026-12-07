@@ -28,7 +28,7 @@ Point any OpenAI SDK, LangChain, CrewAI, AutoGen, or OpenClaw agent at `AgentShi
 
 5. **Real Webhook Alerting + Polar.sh License Gating + Dark-Mode Dashboard**
    - Native payloads for **Slack**, **Discord**, **Telegram**, and **Generic JSON** webhooks.
-   - **Polar.sh License Key Gating** (`POLAR_ORGANIZATION_ID`) supporting Free (3 agents), **Pro ($49/mo, 25 agents)**, and **Scale ($199/mo, unlimited agents)**.
+   - **Polar.sh License Key Gating** (`POLAR_ORGANIZATION_ID`) supporting Free (3 agents), **Pro ($15/mo, 25 agents)**, and **Scale ($49/mo, unlimited agents)**.
    - Single-container dark-mode dashboard at `/` with live KPI cards, key management, inline guardrail editing, live request/alert logs, and upgrade CTA.
 
 ---

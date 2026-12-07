@@ -364,7 +364,7 @@ resp = client.chat.completions.create(
           <div class="price-card popular">
             <span class="pop-badge">Popular</span>
             <div class="price-tier">Pro</div>
-            <div class="price-amt">$49<span>/mo</span></div>
+            <div class="price-amt">$15<span>/mo</span></div>
             <div class="price-desc">For production AI teams running autonomous workflows 24/7.</div>
             <ul class="price-list">
               <li><span class="check">✓</span> Up to 25 active agent keys</li>
@@ -372,12 +372,12 @@ resp = client.chat.completions.create(
               <li><span class="check">✓</span> Encrypted BYOK OpenAI / OpenRouter / Anthropic / Gemini</li>
               <li><span class="check">✓</span> Unlimited Slack, Discord &amp; Telegram alerts</li>
             </ul>
-            <a class="btn btn-primary" href="{pro_url}" target="_blank" rel="noopener">Upgrade to Pro ($49/mo)</a>
+            <a class="btn btn-primary" href="{pro_url}" target="_blank" rel="noopener">Upgrade to Pro ($15/mo)</a>
           </div>
 
           <div class="price-card">
             <div class="price-tier">Scale</div>
-            <div class="price-amt">$199<span>/mo</span></div>
+            <div class="price-amt">$49<span>/mo</span></div>
             <div class="price-desc">Unlimited scale for high-volume multi-agent fleets.</div>
             <ul class="price-list">
               <li><span class="check">✓</span> Unlimited active agent keys</li>
@@ -385,7 +385,7 @@ resp = client.chat.completions.create(
               <li><span class="check">✓</span> Priority support &amp; dedicated self-host Docker image</li>
               <li><span class="check">✓</span> Full Polar.sh team license key</li>
             </ul>
-            <a class="btn btn-secondary" href="{scale_url}" target="_blank" rel="noopener">Upgrade to Scale ($199/mo)</a>
+            <a class="btn btn-secondary" href="{scale_url}" target="_blank" rel="noopener">Upgrade to Scale ($49/mo)</a>
           </div>
         </div>
       </div>

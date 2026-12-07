@@ -283,8 +283,8 @@ def render_app_html(settings: Settings) -> str:
             Upgrade this workspace via Polar.sh, then paste your <code class="mono">polar_as_...</code> license key below to unlock immediately.
           </p>
           <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px;">
-            <a id="btnProUpgrade" class="btn btn-primary btn-sm" href="{pro_url}" target="_blank" rel="noopener">Upgrade Pro ($49/mo)</a>
-            <a id="btnScaleUpgrade" class="btn btn-secondary btn-sm" href="{scale_url}" target="_blank" rel="noopener">Upgrade Scale ($199/mo)</a>
+            <a id="btnProUpgrade" class="btn btn-primary btn-sm" href="{pro_url}" target="_blank" rel="noopener">Upgrade Pro ($15/mo)</a>
+            <a id="btnScaleUpgrade" class="btn btn-secondary btn-sm" href="{scale_url}" target="_blank" rel="noopener">Upgrade Scale ($49/mo)</a>
           </div>
           <div id="licMsg" class="alert-box hidden"></div>
           <form onsubmit="activateLicense(event)" style="display:flex;gap:8px;">
