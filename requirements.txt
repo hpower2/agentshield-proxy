@@ -1,0 +1,1 @@
+# Zero external runtime dependencies — AgentShield Proxy runs on Python 3.10+ standard library.

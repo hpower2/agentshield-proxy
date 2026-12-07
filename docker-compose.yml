@@ -1,0 +1,23 @@
+services:
+  agentshield:
+    build: .
+    container_name: agentshield-proxy
+    restart: unless-stopped
+    ports:
+      - "${AGENTSHIELD_PORT:-8787}:8787"
+    environment:
+      AGENTSHIELD_HOST: "0.0.0.0"
+      AGENTSHIELD_PORT: "8787"
+      AGENTSHIELD_DB_PATH: "/data/agentshield.db"
+      OPENAI_UPSTREAM_URL: "${OPENAI_UPSTREAM_URL:-https://api.openai.com/v1}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      ADMIN_API_KEY: "${ADMIN_API_KEY:-}"
+      POLAR_ORGANIZATION_ID: "${POLAR_ORGANIZATION_ID:-}"
+      POLAR_CHECKOUT_PRO_URL: "${POLAR_CHECKOUT_PRO_URL:-https://polar.sh/agentshield/pro}"
+      POLAR_CHECKOUT_SCALE_URL: "${POLAR_CHECKOUT_SCALE_URL:-https://polar.sh/agentshield/scale}"
+      AGENTSHIELD_MOCK_UPSTREAM: "${AGENTSHIELD_MOCK_UPSTREAM:-false}"
+    volumes:
+      - agentshield_data:/data
+
+volumes:
+  agentshield_data:
